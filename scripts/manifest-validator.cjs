@@ -1,4 +1,4 @@
-// Снимок production validator src/shared/tgws-capabilities.ts; bundled data исключены.
+// Снимок src/shared/tgws-capabilities.ts для проверки выпуска. Создан sync-validator.cjs.
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.TGWS_SCHEMA_LIMIT = exports.TGWS_CAPABILITY_REPO = void 0;
@@ -15,7 +15,7 @@ exports.bundledTgwsCapabilities = bundledTgwsCapabilities;
 exports.legacyTgwsValues = legacyTgwsValues;
 exports.compileTgwsOptions = compileTgwsOptions;
 const bundled = {};
-const routing = {};
+const routing = [{ "wsAliases": { "203": 2 }, "wsTemplates": { "normal": ["kws{dc}.web.telegram.org"], "media": ["kws{dc}-1.web.telegram.org", "kws{dc}.web.telegram.org"] }, "wsPath": "/apiws", "wsTestPath": "/apiws_test", "tcpPort": 443 }, { "wsAliases": { "203": 2 }, "wsTemplates": { "normal": ["kws{dc}.web.telegram.org", "kws{dc}-1.web.telegram.org"], "media": ["kws{dc}-1.web.telegram.org", "kws{dc}.web.telegram.org"] }, "wsPath": "/apiws", "wsTestPath": "/apiws_test", "tcpPort": 443 }, { "wsAliases": { "203": 2 }, "wsTemplates": { "normal": ["kws{dc}.web.telegram.org", "kws{dc}-1.web.telegram.org"], "media": ["kws{dc}-1.web.telegram.org", "kws{dc}.web.telegram.org"] }, "wsPath": "/apiws", "wsTestPath": null, "tcpPort": 443 }];
 function tgwsOptionHasCustomValue(field, value) {
     return JSON.stringify(value) !== JSON.stringify(field.default);
 }
@@ -39,11 +39,55 @@ function tgwsFieldLabel(field, language) {
     const label = field.label[language.startsWith('ru') ? 'ru' : 'en'];
     return field.upstreamLabelKey || label === field.flag ? label : `${label} (${field.flag})`;
 }
+// IPv4 prefixes published at https://core.telegram.org/resources/cidr.txt
+function telegramAddress(ip) {
+    if (typeof ip !== 'string' || !/^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/.test(ip))
+        return false;
+    const [a, b, c, d] = ip.split('.').map(Number);
+    if (d > 255)
+        return false;
+    return (a === 149 && b === 154 && c >= 160 && c <= 175) ||
+        (a === 91 && b === 105 && (c === 192 || c === 193)) ||
+        (a === 91 && b === 108 && ((c >= 4 && c <= 23) || (c >= 56 && c <= 59))) ||
+        (a === 185 && b === 76 && c === 151);
+}
+function checkedRouting(s, data) {
+    const { binarySha256, upstreamCommit, dcIps, testDcIps, redirects, sourceDigests } = data;
+    const source = sourceDigests?.['proxy/tg_ws_proxy.py'];
+    const validMap = (map) => map && typeof map === 'object' &&
+        !Array.isArray(map) && Object.keys(map).length <= 32 &&
+        Object.entries(map).every(([dc, ip]) => /^[1-9]\d{0,2}$/.test(dc) && telegramAddress(ip));
+    const defaults = s.fields.find(f => f.id === 'dcIp')?.default;
+    const test = s.fields.some(f => f.id === 'forceTestDc' && !f.unsupported);
+    if (binarySha256 !== s.binarySha256 || upstreamCommit !== s.upstreamCommit ||
+        !source || !/^[a-f0-9]{64}$/.test(source) || source !== s.sourceSha256 ||
+        !validMap(dcIps) || !dcIps['4'] || !validMap(testDcIps) || test !== !!Object.keys(testDcIps).length ||
+        !validMap(redirects) || !Array.isArray(defaults) || Object.keys(redirects).length !== defaults.length ||
+        !Object.entries(redirects).every(([dc, ip]) => defaults.includes(dc + ':' + ip)))
+        throw new Error('TgWs routing identity or addresses mismatch');
+    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    const model = Object.values(routing).find(r => r.tcpPort === data.tcpPort && r.wsPath === data.wsPath && r.wsTestPath === data.wsTestPath &&
+        test === !!r.wsTestPath && same(r.wsAliases, data.wsAliases) &&
+        same(r.wsTemplates.normal, data.wsTemplates?.normal) && same(r.wsTemplates.media, data.wsTemplates?.media));
+    if (!model)
+        throw new Error('Unsupported TgWs routing format');
+    const { wsAliases, wsTemplates, wsPath, wsTestPath, tcpPort } = model;
+    const ws = {};
+    for (const dc of Object.keys(dcIps)) {
+        const alias = wsAliases[dc] ?? dc;
+        const expand = (pattern) => pattern.replace('{dc}', String(alias));
+        ws[dc] = { normal: wsTemplates.normal.map(expand), media: wsTemplates.media.map(expand) };
+        if (!same(ws[dc].normal, data.ws?.[dc]?.normal) || !same(ws[dc].media, data.ws?.[dc]?.media))
+            throw new Error('TgWs routing template mismatch');
+    }
+    return { binarySha256, upstreamCommit, dcIps, testDcIps, redirects, ws, wsAliases, wsTemplates,
+        wsPath, wsTestPath, tcpPort, sourceDigests: { 'proxy/tg_ws_proxy.py': source } };
+}
 /** Endpoint metadata never authorizes a binary and requires exact attestation. */
 function tgwsRoutingForSchema(schema) {
     if (!schema)
         return null;
-    const entry = routing[schema.version];
+    const entry = schema.routing ?? routing[schema.version];
     return entry &&
         entry.binarySha256 === schema.binarySha256 &&
         entry.upstreamCommit === schema.upstreamCommit
@@ -147,6 +191,17 @@ function validateTgwsValue(field, value) {
                     .some((n) => Number(n) > 255)))
             fail();
     }
+    if (field.format === 'dc') {
+        // The native IPv4 parser rejects decimal octets with leading zeroes.
+        // Canonicalize only after validation; keep the caller's saved array intact.
+        const canonical = items.map((item) => {
+            const [dc, ip] = item.split(':');
+            return `${dc}:${ip.split('.').map((octet) => String(Number(octet))).join('.')}`;
+        });
+        if (canonical.every((item, index) => item === items[index]))
+            return value;
+        return Array.isArray(value) ? canonical : canonical[0];
+    }
     return value;
 }
 function validateTgwsManifest(value, version, digest) {
@@ -247,6 +302,8 @@ function validateTgwsManifest(value, version, digest) {
         if (supportedTgwsField(f, s))
             validateTgwsValue(f, f.default);
     }
+    if (s.routing !== undefined)
+        s.routing = checkedRouting(s, s.routing);
     return s;
 }
 function bundledTgwsCapabilities(version) {
@@ -305,7 +362,7 @@ function compileTgwsOptions(schema, legacy, overrides) {
             unavailable.push(id);
     for (const f of schema.fields) {
         const entry = own(overrides, f.id) ? overrides[f.id] : undefined;
-        const value = entry ? entry.value : own(values, f.id) ? values[f.id] : f.default;
+        let value = entry ? entry.value : own(values, f.id) ? values[f.id] : f.default;
         if (!supportedTgwsField(f, schema) ||
             (entry && entry.semantics !== f.semantics) ||
             (!entry && own(values, f.id) && f.semantics !== 1)) {
@@ -322,7 +379,7 @@ function compileTgwsOptions(schema, legacy, overrides) {
             unavailable.push(f.id);
             continue;
         }
-        validateTgwsValue(f, value);
+        value = validateTgwsValue(f, value);
         if (JSON.stringify(value) === JSON.stringify(f.default))
             continue;
         if (f.type === 'boolean') {

@@ -69,7 +69,8 @@ def main():
     print(run([sys.executable, '-m', 'PyInstaller', *flags, '_cli.py'], root, 1200).stdout)
     exe = root / 'dist/TgWsProxy_windows.exe'
     result = run([str(exe), '--help'], root, 45)
-    if not re.search(r'usage:\s*TgWsProxy', result.stdout + result.stderr):
+    help_output = result.stdout + result.stderr
+    if not re.search(r'usage:\s*TgWsProxy', help_output, re.I):
         raise ValueError('Нет штатного --help')
     print('PASS: CLI --help')
     # Only our own process tree is stopped, never by image name.
@@ -112,13 +113,15 @@ def main():
     review = [f['flag'] for f in schema['fields'] if f.get('unsupported') or f['type'] == 'unknown']
     if review:
         raise ValueError('Нужна семантическая проверка: ' + ', '.join(review))
+    release = load('release')
+    release.validate_help(schema['fields'], help_output)
     (bundle / 'capabilities.json').write_text(json.dumps(schema, ensure_ascii=False), encoding='utf-8')
     load('make-routing-contracts').validate(sources)
     routing = load('generate-routing').generate({'commit': commit, 'assetDigest': hashlib.sha256(binary).hexdigest()}, sources, schema)
     (bundle / 'routing.json').write_text(json.dumps(routing, ensure_ascii=False), encoding='utf-8')
     (bundle / 'build-info.json').write_text(json.dumps({'source': commit, 'python': sys.version, 'dependencies': run([sys.executable, '-m', 'pip', 'freeze']).stdout,
         'pipReport': json.loads((root / 'pip-report.json').read_text(encoding='utf-8'))}), encoding='utf-8')
-    load('release').validate_bundle({name: (bundle / name).read_bytes() for name in load('release').NAMES}, {'tag': os.environ['TAG'], 'commit': commit})
+    release.validate_bundle({name: (bundle / name).read_bytes() for name in release.NAMES}, {'tag': os.environ['TAG'], 'commit': commit})
     print('PASS: PE x64, schema identity/digest, reviewed routing, complete bundle')
     print(run(['node', str(Path(__file__).with_name('validate-manifest.cjs')), str(bundle / 'capabilities.json')]).stdout)
 

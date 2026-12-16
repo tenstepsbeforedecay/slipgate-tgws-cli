@@ -5,6 +5,8 @@ import json
 import os
 import re
 import struct
+import subprocess
+from datetime import datetime
 import time
 import urllib.error
 import urllib.request
@@ -125,6 +127,26 @@ def find_release(api, tag):
     return matches[0] if matches else None
 
 
+def check_published(release, plan):
+    assets = release.get('assets') or []
+    body = (release.get('body') or '').replace('\r\n', '\n')
+    expected = None
+    if body.startswith(PREFIX):
+        marker = json.loads(body[len(PREFIX):-4])
+        expected = marker.get('assets')
+        if marker.get('source') != plan or not isinstance(expected, dict) or set(expected) != set(NAMES):
+            raise ValueError('Описание опубликованного выпуска не совпадает с исходниками или комплектом')
+    names = set(NAMES) if expected is not None else {'TgWsProxy_windows.exe'}
+    if release.get('prerelease') is not False or len(assets) != len(names) or {a['name'] for a in assets} != names:
+        raise ValueError('Уже опубликованный выпуск требует проверки состава файлов')
+    for asset in assets:
+        name, size, digest = asset['name'], asset.get('size'), asset.get('digest') or ''
+        if (asset.get('state') != 'uploaded' or not isinstance(size, int) or not 0 < size <= NAMES[name]
+                or not re.fullmatch('sha256:[a-f0-9]{64}', digest)
+                or expected is not None and expected[name] != {'size': size, 'sha256': digest[7:]}):
+            raise ValueError('Опубликованный файл требует проверки: ' + name)
+
+
 def ownership(release, plan, workflow):
     body = release.get('body') or ''
     if not release['draft'] or release.get('author', {}).get('login') != 'github-actions[bot]' or not body.startswith(PREFIX) or not body.endswith('\n-->'):
@@ -132,7 +154,16 @@ def ownership(release, plan, workflow):
     marker = json.loads(body[len(PREFIX):-4])
     if marker['repo'] != REPO or marker['source'] != plan or marker['workflow'] != workflow or not re.fullmatch(r'[1-9][0-9]{0,19}', marker['run']):
         raise ValueError('Draft принадлежит другому source/workflow')
+    if release['tag_name'] != plan['tag'] or release.get('prerelease') is not False or release.get('target_commitish') != workflow:
+        raise ValueError('Изменились тег, тип или целевой коммит черновика')
     return marker
+
+
+def validate_help(fields, output):
+    flags = set(re.findall(r'--[a-z][a-z0-9-]*', output))
+    missing = [field['flag'] for field in fields if field['flag'] not in flags]
+    if not fields or missing:
+        raise ValueError('Параметры манифеста не совпадают со справкой EXE: ' + (', '.join(missing) or 'пустой список'))
 
 
 def validate_bundle(files, plan):
@@ -164,6 +195,9 @@ def validate_bundle(files, plan):
     routing = json.loads(files['routing.json'])
     if routing['upstreamCommit'] != plan['commit'] or routing['binarySha256'] != sha(exe):
         raise ValueError('Несовпадение routing identity')
+    info = json.loads(files['build-info.json'])
+    if not isinstance(info, dict) or info.get('source') != plan['commit']:
+        raise ValueError('Исходный коммит в build-info.json не совпадает с версией сборки')
     return {name: {'sha256': sha(data), 'size': len(data)} for name, data in files.items()}
 
 
@@ -176,11 +210,12 @@ def publish(api, plan, workflow, run, files, sleep=time.sleep):
     for attempt in range(5):
         release = find_release(api, plan['tag'])
         if release and not release['draft']:
+            check_published(release, plan)
             return 'existing-published'
         try:
             if release is None:
                 release = api.call(f'repos/{REPO}/releases', 'POST', {'tag_name': plan['tag'], 'target_commitish': workflow,
-                    'name': 'CLI ' + plan['tag'], 'body': body, 'draft': True, 'prerelease': False})
+                    'name': 'Slipgate-TGWS ' + plan['tag'], 'body': body, 'draft': True, 'prerelease': False})
             owned = ownership(release, plan, workflow)
             if owned != marker:
                 raise ValueError('Нужен исходный CI artifact из run ' + owned['run'])
@@ -230,6 +265,27 @@ def publish(api, plan, workflow, run, files, sleep=time.sleep):
     raise RuntimeError('Не удалось завершить публикацию')
 
 
+def report_schedule(now):
+    try:
+        last = subprocess.check_output([
+            'gh', 'api', f'repos/{REPO}/actions/workflows/build-cli.yml/runs?event=schedule&status=success&per_page=1',
+            '--jq', '.workflow_runs[0].created_at // empty'
+        ], text=True, timeout=12, stderr=subprocess.DEVNULL).strip()
+        elapsed = now - datetime.fromisoformat(last).timestamp()
+        warning = elapsed > 7200
+        message = f'С предыдущего успешного планового запуска прошло {int(elapsed // 60)} мин.'
+    except (OSError, ValueError, subprocess.SubprocessError):
+        warning, message = True, 'Не удалось определить время предыдущего успешного планового запуска.'
+    if warning:
+        print('::warning::' + message)
+    if os.environ.get('GITHUB_STEP_SUMMARY'):
+        try:
+            with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as stream:
+                stream.write(message + '\n')
+        except OSError:
+            print('::warning::Не удалось сохранить сводку расписания.')
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('phase', choices=['resolve', 'publish', 'validate'])
@@ -243,11 +299,15 @@ def main():
     workflow = os.environ['GITHUB_SHA']
     if not re.fullmatch('[a-f0-9]{40}', workflow):
         raise ValueError('Неверный workflow commit')
+    if args.phase == 'resolve' and os.environ.get('GITHUB_EVENT_NAME') == 'schedule':
+        report_schedule(time.time())
     if args.phase in ['resolve', 'validate']:
         plan = upstream(api, os.environ.get('REQUESTED_TAG', ''))
         # Validation ignores target releases entirely: even an already mirrored
         # tag must build, and no draft/recovery state is read or changed.
         release = find_release(api, plan['tag']) if args.phase == 'resolve' else None
+        if release and not release['draft']:
+            check_published(release, plan)
         recover = ownership(release, plan, workflow)['run'] if release and release['draft'] else ''
         out = {**plan, 'skip': str(bool(release and not release['draft'])).lower(), 'recover': recover}
         with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as stream:

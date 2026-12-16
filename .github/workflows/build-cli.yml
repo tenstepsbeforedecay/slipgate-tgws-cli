@@ -1,7 +1,7 @@
-name: build-cli
+name: Slipgate-TGWS
 on:
   schedule:
-    - cron: '0 */2 * * *'
+    - cron: '17,47 * * * *'
   workflow_dispatch:
     inputs:
       mode:
@@ -16,7 +16,7 @@ on:
         required: false
 permissions: {}
 concurrency:
-  group: build-cli-publication
+  group: ${{ inputs.mode == 'validate' && 'build-cli-validation' || 'build-cli-publication' }}
   cancel-in-progress: false
 jobs:
   resolve:
@@ -24,6 +24,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
+      actions: read
       contents: write # List releases скрывает drafts от токена без push access.
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}

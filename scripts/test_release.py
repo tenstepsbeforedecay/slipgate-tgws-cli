@@ -1,4 +1,5 @@
 import importlib.util
+import ast
 import unittest
 import io
 import json
@@ -27,7 +28,7 @@ def bundle():
               'binarySha256': r.sha(binary), 'sourceSha256': 'c'*64, 'platform': 'win32', 'arch': 'x64', 'fields': []}
     routing = {'upstreamCommit': PLAN['commit'], 'binarySha256': r.sha(binary)}
     return {'TgWsProxy_windows.exe': binary, 'capabilities.json': json.dumps(schema).encode(),
-            'routing.json': json.dumps(routing).encode(), 'build-info.json': b'{}'}
+            'routing.json': json.dumps(routing).encode(), 'build-info.json': json.dumps({'source': PLAN['commit']}).encode()}
 
 
 class FakeAPI:
@@ -48,7 +49,7 @@ class FakeAPI:
         if method != 'GET':
             self.mutations.append((method, path))
         if method == 'POST' and path.endswith('/releases'):
-            self.release = {**body, 'id': 1, 'author': {'login': 'github-actions[bot]'}}
+            self.release = {**body, 'id': 1, 'author': {'login': 'github-actions[bot]'}, 'assets': self.assets}
             if self.race:
                 self.release['draft'] = False
                 raise OSError('Concurrent publish')
@@ -73,7 +74,7 @@ class FakeAPI:
                 raise OSError('Lost publish response')
             return self.release.copy()
         if method == 'DELETE':
-            self.assets = [a for a in self.assets if str(a['id']) != path.rsplit('/', 1)[1]]
+            self.assets[:] = [a for a in self.assets if str(a['id']) != path.rsplit('/', 1)[1]]
 
 
 def publish(api, files=None):
@@ -82,6 +83,62 @@ def publish(api, files=None):
 
 
 class Contract(unittest.TestCase):
+    def test_release_title_preserves_the_upstream_tag(self):
+        api = FakeAPI()
+        publish(api)
+        self.assertEqual(api.release['name'], 'Slipgate-TGWS ' + PLAN['tag'])
+        self.assertEqual(api.release['tag_name'], PLAN['tag'])
+
+    def test_pip_report_utf8_on_windows_ansi_locale(self):
+        # Исполняем только выражение чтения отчёта, без сборки и запуска upstream.
+        source = Path(__file__).with_name('build-ci.py').read_text(encoding='utf-8')
+        report = next(value for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Dict)
+                      for key, value in zip(node.keys, node.values)
+                      if isinstance(key, ast.Constant) and key.value == 'pipReport')
+        expression = compile(ast.Expression(report), '<pipReport>', 'eval')
+        path_open = Path.open
+
+        def ansi_open(path, mode='r', buffering=-1, encoding=None, errors=None, newline=None):
+            if 'b' not in mode and encoding in (None, 'locale'):
+                encoding = 'cp1252'
+            return path_open(path, mode, buffering, encoding, errors, newline)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            payload = {'install': [{'metadata': {'summary': 'Ł Кириллица 日本語'}}]}
+            report_path = root / 'pip-report.json'
+            report_path.write_bytes(json.dumps(payload, ensure_ascii=False).encode('utf-8'))
+            with patch.object(Path, 'open', ansi_open):
+                self.assertEqual(eval(expression, {'json': json, 'root': root}), payload)
+                # Повреждённый отчёт по-прежнему блокирует упаковку.
+                report_path.write_bytes(b'\xff')
+                with self.assertRaises(UnicodeDecodeError):
+                    eval(expression, {'json': json, 'root': root})
+                report_path.write_bytes(b'{invalid json')
+                with self.assertRaises(json.JSONDecodeError):
+                    eval(expression, {'json': json, 'root': root})
+
+    def test_schedule_off_peak_and_isolated_from_validation(self):
+        local = Path(__file__).with_name('build-cli.yml')
+        text = (local if local.exists() else Path(__file__).parents[1] / '.github/workflows/build-cli.yml').read_text(encoding='utf-8')
+        self.assertIn("cron: '17,47 * * * *'", text)
+        self.assertIn("inputs.mode == 'validate' && 'build-cli-validation' || 'build-cli-publication'", text)
+        self.assertIn('actions: read', text.split('  validate-resolve:')[0])
+
+    def test_schedule_gap_is_visible_but_never_blocks_resolution(self):
+        for timestamp, warning in [('2026-12-16T11:30:00Z', False), ('2026-12-15T08:00:00Z', True),
+                                   ('', True), ('invalid', True), (TimeoutError(), True)]:
+            with self.subTest(timestamp=timestamp), tempfile.TemporaryDirectory() as tmp:
+                summary = Path(tmp) / 'summary'
+                with patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': str(summary)}), patch('subprocess.check_output') as history, patch('builtins.print') as log:
+                    if isinstance(timestamp, Exception):
+                        history.side_effect = timestamp
+                    else:
+                        history.return_value = timestamp
+                    r.report_schedule(1797422400)
+                    self.assertTrue(summary.read_text(encoding='utf-8').strip())
+                    self.assertEqual('::warning::' in str(log.call_args_list), warning)
+
     def test_workflow_mode_and_branch_gate_matrix(self):
         local = Path(__file__).with_name('build-cli.yml')
         text = (local if local.exists() else Path(__file__).parents[1] / '.github/workflows/build-cli.yml').read_text(encoding='utf-8')
@@ -123,11 +180,28 @@ class Contract(unittest.TestCase):
             env = {'RUN_MODE': 'release', 'GH_TOKEN': 'dummy', 'GITHUB_REPOSITORY': r.REPO,
                    'GITHUB_SHA': WORKFLOW, 'GITHUB_OUTPUT': output}
             api = FakeAPI()
-            api.release = {'tag_name': PLAN['tag'], 'draft': False}
+            api.release = {'tag_name': PLAN['tag'], 'draft': False, 'prerelease': False,
+                           'assets': [{'name': 'TgWsProxy_windows.exe', 'state': 'uploaded',
+                                       'size': 512, 'digest': 'sha256:' + 'c'*64}]}
             with patch.dict(os.environ, env, clear=True), patch('sys.argv', ['release.py', 'resolve']), patch('release.API', return_value=api), patch('release.upstream', return_value=PLAN):
                 r.main()
             self.assertIn('skip=true\nrecover=\n', Path(output).read_text())
             self.assertEqual(api.mutations, [])
+
+    def test_published_release_needs_usable_assets_before_skip(self):
+        api = FakeAPI()
+        publish(api)
+        before = list(api.mutations)
+        r.check_published(api.release, PLAN)
+        for change in [{'assets': []}, {'assets': api.assets[:1]}, {'assets': api.assets + api.assets[:1]},
+                       {'assets': [dict(a, size=a['size'] + 1) for a in api.assets]},
+                       {'assets': [dict(a, digest='sha256:' + 'a'*64) for a in api.assets]},
+                       {'prerelease': True}]:
+            with self.subTest(change=list(change)), self.assertRaises(ValueError):
+                r.check_published({**api.release, **change}, PLAN)
+        with self.assertRaises(ValueError):
+            r.check_published(api.release, dict(PLAN, commit='e'*40))
+        self.assertEqual(api.mutations, before)
 
     def test_validation_resolves_published_tag_without_touching_mirror(self):
         class SourceOnly:
@@ -261,7 +335,8 @@ class Contract(unittest.TestCase):
     def test_concurrent_race_published_never_overwritten(self):
         api = FakeAPI()
         api.race = True
-        self.assertEqual(publish(api), 'existing-published')
+        with self.assertRaisesRegex(ValueError, 'состава файлов'):
+            publish(api)
         self.assertEqual(len(api.mutations), 1)
 
     def test_lost_publish_response_reconciles(self):
@@ -284,7 +359,7 @@ class Contract(unittest.TestCase):
         with self.assertRaises(ValueError):
             publish(api)
         files = bundle()
-        files['build-info.json'] = b'{"different":true}'
+        files['build-info.json'] += b'\n'
         mutations = list(api.mutations)
         with self.assertRaisesRegex(ValueError, 'исходный CI artifact'):
             publish(api, files)
@@ -298,6 +373,39 @@ class Contract(unittest.TestCase):
                 with self.assertRaises((ValueError, KeyError)):
                     publish(api, files)
                 self.assertEqual(api.mutations, [])
+
+    def test_manifest_flags_match_binary_help(self):
+        fields = [{'flag': '--pool-size'}, {'flag': '--verbose'}]
+        r.validate_help(fields, 'usage: TgWsProxy [--pool-size N]\n-v, --verbose')
+        for sample in ['--pool-size-extra --verbose', '--pool-size', '']:
+            with self.subTest(sample=sample), self.assertRaises(ValueError):
+                r.validate_help(fields, sample)
+        with self.assertRaises(ValueError):
+            r.validate_help([], 'usage: TgWsProxy [--pool-size N]')
+
+    def test_build_info_must_match_source_before_draft(self):
+        for data in [b'{', b'[]', b'{}', json.dumps({'source': 'f' * 40}).encode()]:
+            with self.subTest(data=data):
+                api, files = FakeAPI(), bundle()
+                files['build-info.json'] = data
+                with self.assertRaises(ValueError):
+                    publish(api, files)
+                self.assertEqual(api.mutations, [])
+
+    def test_draft_changes_during_readback_stop_before_publish(self):
+        for changes in [{'tag_name': 'v2.0.1'}, {'prerelease': True}, {'target_commitish': 'c' * 40}]:
+            with self.subTest(changes=changes):
+                class ChangedDraft(FakeAPI):
+                    def call(self, path, method='GET', body=None, **kwargs):
+                        result = super().call(path, method, body, **kwargs)
+                        if kwargs.get('binary'):
+                            self.release.update(changes)
+                        return result
+                api = ChangedDraft()
+                with self.assertRaises(ValueError):
+                    publish(api)
+                self.assertTrue(api.release['draft'])
+                self.assertNotIn('PATCH', [method for method, _ in api.mutations])
 
     def test_unsupported_and_duplicate_fields_fail_closed(self):
         for fields in [[{'unsupported': True}], [{'type': 'unknown'}],
